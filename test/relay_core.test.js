@@ -688,3 +688,128 @@ describe("push delivery", () => {
     ).rejects.toMatchObject({ statusCode: 400 });
   });
 });
+
+describe("App Guard (Phase 2C)", () => {
+  const {
+    appGuardPushMessage,
+    normalizeAppGuardAlerts,
+    normalizeAppGuardKeys,
+  } = require("../src/relay_core");
+  const { deviceJson } = require("../src/helpers");
+
+  // The vector the Dart side and the service's --self-test use.
+  const signPublicKey =
+    "BFFcPW6545a5BNP-yn9U_c0MwemXvzddylFa0KbDtANfRTa-OlDzGPv5pUdZAqIhUCvvDVfgjFOyzApW8X2fk1Q";
+  const signature =
+    "5uqxTNDpBQzdhMbYoT3epMmkdOudj2OMmL7TIkaxESoM4CZHe7OvnqKjHDYJN8NHazvGiV1AC2DoTHabg6pqVQ";
+  const boxPublicKey = "A".repeat(43);
+  const answer = {
+    action: "approve",
+    holdId: 7,
+    challenge: "Q2hhbGxlbmdlLWZvci1ob2xkLTctMDEyMzQ1Njc4OWFi",
+    exp: 1764300060000,
+    keyId: "4269889431e31319",
+    signature,
+  };
+
+  test("a linked phone sends a signed answer on the control lane", () => {
+    const command = normalizeRemoteCommand(
+      { type: "appGuard", targetDesktopId: "pc", payload: { ...answer, extra: "x" } },
+      device(["run"]),
+      now,
+    );
+    expect(command.lane).toBe("control");
+    expect(command.targetDesktopId).toBe("pc");
+    // Only the fields the desktop checks travel on.
+    expect(command.payload).toEqual(answer);
+  });
+
+  test("an answer must name its desktop", () => {
+    expectRejected(
+      () => normalizeRemoteCommand({ type: "appGuard", payload: answer }, device(["run"]), now),
+      400,
+      "target desktop",
+    );
+  });
+
+  test("a malformed answer is refused before it is stored", () => {
+    for (const bad of [
+      { action: "unlock" },
+      { holdId: "7" },
+      { holdId: -1 },
+      { exp: 0 },
+      { challenge: "not base64url!" },
+      { keyId: "XYZ" },
+      { signature: signature.slice(1) },
+    ]) {
+      expectRejected(
+        () =>
+          normalizeRemoteCommand(
+            { type: "appGuard", targetDesktopId: "pc", payload: { ...answer, ...bad } },
+            device(["run"]),
+            now,
+          ),
+        400,
+      );
+    }
+  });
+
+  test("phone keys are checked for shape, and empty keys withdraw them", () => {
+    expect(normalizeAppGuardKeys({ signPublicKey, boxPublicKey, pushToken: "tok" })).toEqual({
+      signPublicKey,
+      boxPublicKey,
+      fcmToken: "tok",
+    });
+    expect(normalizeAppGuardKeys({ signPublicKey: "", boxPublicKey: "" })).toBeNull();
+    expectRejected(() => normalizeAppGuardKeys({ signPublicKey: "abc", boxPublicKey }), 400);
+    expectRejected(
+      () => normalizeAppGuardKeys({ signPublicKey, boxPublicKey: "short" }),
+      400,
+    );
+    expectRejected(
+      () => normalizeAppGuardKeys({ signPublicKey, boxPublicKey, pushToken: "has space" }),
+      400,
+    );
+  });
+
+  test("the device listing shows published keys, never the token", () => {
+    const json = deviceJson({
+      id: "d1",
+      appGuard: { signPublicKey, boxPublicKey, fcmToken: "secret-token" },
+    });
+    expect(json.appGuard).toEqual({ signPublicKey, boxPublicKey, push: true });
+    expect(JSON.stringify(json)).not.toContain("secret-token");
+    expect(deviceJson({ id: "d2", appGuard: null }).appGuard).toBeUndefined();
+  });
+
+  test("alerts are envelopes for named devices, within limits", () => {
+    expect(
+      normalizeAppGuardAlerts({ alerts: [{ deviceId: "d1", envelope: "AQID", tag: "t" }] }),
+    ).toEqual([{ deviceId: "d1", envelope: "AQID", tag: "t" }]);
+    expectRejected(() => normalizeAppGuardAlerts({ alerts: [] }), 400);
+    expectRejected(() => normalizeAppGuardAlerts({ alerts: [{ envelope: "AQID" }] }), 400);
+    expectRejected(
+      () => normalizeAppGuardAlerts({ alerts: [{ deviceId: "d1", envelope: "a b" }] }),
+      400,
+    );
+    expectRejected(
+      () =>
+        normalizeAppGuardAlerts({
+          alerts: [{ deviceId: "d1", envelope: "A".repeat(3001) }],
+        }),
+      400,
+    );
+  });
+
+  test("the push says nothing an app or machine name could hide in", () => {
+    const message = appGuardPushMessage(
+      { deviceId: "d1", envelope: "AQID", tag: "app-guard-r1" },
+      "tok",
+    ).message;
+    expect(message.token).toBe("tok");
+    expect(message.data).toMatchObject({ kind: "appGuard", envelope: "AQID", tag: "app-guard-r1" });
+    expect(message.notification.title).toBe("Khoá ứng dụng");
+    expect(message.android.notification.channel_id).toBe("app_guard_alert_v1");
+    expect(message.android.notification.tag).toBe("app-guard-r1");
+  });
+});

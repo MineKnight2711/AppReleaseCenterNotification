@@ -35,6 +35,10 @@ const COMMAND_TYPE_SCOPES = {
   // A phone that may run release scripts may run the release flow itself.
   release: "run",
   releaseControl: "run",
+  // An App Guard answer is signed by a key the desktop's owner trusted with
+  // the App Guard password; the desktop (or its SYSTEM service) checks the
+  // signature. The relay only needs to know the device is linked.
+  appGuard: "run",
 };
 
 // Types that must name the machine they are for. Release commands keep
@@ -49,6 +53,7 @@ const DESKTOP_SCOPED_COMMAND_TYPES = [
   "iosQuery",
   "release",
   "releaseControl",
+  "appGuard",
 ];
 
 // Types a device may only send to the desktop that paired it. An iOS build
@@ -152,6 +157,8 @@ const COMMAND_TYPE_LANES = {
   release: "release",
   // Reads and stop: answered while a release holds the runner.
   releaseControl: "control",
+  // A frozen app is waiting; a build must not make it wait longer.
+  appGuard: "control",
 };
 
 const ACCEPTED_COMMAND_TYPES = Object.keys(COMMAND_TYPE_LANES).filter(
@@ -174,6 +181,22 @@ const POWER_ACTIONS = [
 // Long enough to walk away from the machine, short enough that a forgotten
 // command does not fire hours later.
 const MAX_POWER_DELAY_SECONDS = 600;
+
+// App Guard (Phase 2C). Everything the phone and the desktop say about a
+// frozen app is sealed or signed end to end; the relay checks shapes only.
+const APP_GUARD_ACTIONS = ["approve", "deny"];
+const APP_GUARD_PUSH = {
+  channelId: "app_guard_alert_v1",
+  sound: "release_failure",
+  color: "#F59E0B",
+  // Deliberately says nothing about which app or which machine: those are
+  // sealed for the phone, and this text passes through Google in the clear.
+  title: "Khoá ứng dụng",
+  body: "Có lượt mở hoặc nhập sai mật khẩu một ứng dụng bị khoá. Mở Management Remote để xem.",
+};
+const MAX_APP_GUARD_ENVELOPE_LENGTH = 3000;
+const MAX_APP_GUARD_ALERTS = 40;
+const BASE64URL = /^[A-Za-z0-9_-]+$/;
 
 async function waitForQueuedCommands(store, desktopId, waitMs, lane) {
   const deadline = Date.now() + waitMs;
@@ -286,6 +309,34 @@ function normalizeRemotePayload(type, payload) {
       // phone said so deliberately; this only carries the intent across.
       force: payload.force === true,
     };
+  }
+
+  if (type === "appGuard") {
+    const action = stringValue(payload.action);
+    if (!APP_GUARD_ACTIONS.includes(action)) {
+      throw badRequest(`App Guard action must be one of ${APP_GUARD_ACTIONS.join(", ")}.`);
+    }
+    const holdId = payload.holdId;
+    const exp = payload.exp;
+    const challenge = stringValue(payload.challenge);
+    const keyId = stringValue(payload.keyId);
+    const signature = stringValue(payload.signature);
+    if (!Number.isSafeInteger(holdId) || holdId < 0) {
+      throw badRequest("App Guard hold id is invalid.");
+    }
+    if (!Number.isSafeInteger(exp) || exp <= 0) {
+      throw badRequest("App Guard expiry is invalid.");
+    }
+    if (!challenge || challenge.length > 128 || !BASE64URL.test(challenge)) {
+      throw badRequest("App Guard challenge is invalid.");
+    }
+    if (!/^[0-9a-f]{16}$/.test(keyId)) {
+      throw badRequest("App Guard key id is invalid.");
+    }
+    if (signature.length !== 86 || !BASE64URL.test(signature)) {
+      throw badRequest("App Guard signature is invalid.");
+    }
+    return { action, holdId, challenge, exp, keyId, signature };
   }
 
   if (type === "unlock") {
@@ -518,6 +569,73 @@ function releasePushMessage(event, token) {
 
 /// A TestFlight build the phone picked to release again. Only the fields
 /// that identify it; the desktop checks it against Apple before using it.
+/// A phone's App Guard keys, as it publishes them: an ECDSA P-256 key that
+/// signs its answers (65 bytes uncompressed) and an X25519 key alerts are
+/// sealed to (32 bytes), both base64url. Empty keys withdraw them.
+function normalizeAppGuardKeys(body) {
+  const signPublicKey = stringValue(body.signPublicKey);
+  const boxPublicKey = stringValue(body.boxPublicKey);
+  const pushToken = normalizePushToken(body.pushToken);
+  if (!signPublicKey && !boxPublicKey) return null;
+  if (signPublicKey.length !== 87 || !BASE64URL.test(signPublicKey) || !signPublicKey.startsWith("B")) {
+    throw badRequest("App Guard signing key is invalid.");
+  }
+  if (boxPublicKey.length !== 43 || !BASE64URL.test(boxPublicKey)) {
+    throw badRequest("App Guard box key is invalid.");
+  }
+  return { signPublicKey, boxPublicKey, fcmToken: pushToken };
+}
+
+/// Sealed alerts from a desktop, one per phone and event.
+function normalizeAppGuardAlerts(body) {
+  const alerts = Array.isArray(body.alerts) ? body.alerts : null;
+  if (!alerts || alerts.length === 0) throw badRequest("alerts is required.");
+  if (alerts.length > MAX_APP_GUARD_ALERTS) throw badRequest("Too many alerts.");
+  return alerts.map((alert) => {
+    const deviceId = stringValue(alert && alert.deviceId);
+    const envelope = stringValue(alert && alert.envelope);
+    if (!deviceId) throw badRequest("Every alert needs a deviceId.");
+    if (
+      !envelope ||
+      envelope.length > MAX_APP_GUARD_ENVELOPE_LENGTH ||
+      !BASE64URL.test(envelope)
+    ) {
+      throw badRequest("Alert envelope is invalid.");
+    }
+    return { deviceId, envelope, tag: clip(stringValue(alert.tag), 100) };
+  });
+}
+
+/// The FCM message for one alert. The text is fixed; the envelope rides in
+/// the data for the app to open.
+function appGuardPushMessage(alert, token) {
+  return {
+    message: {
+      token,
+      notification: { title: APP_GUARD_PUSH.title, body: APP_GUARD_PUSH.body },
+      data: compactObject({
+        kind: "appGuard",
+        title: APP_GUARD_PUSH.title,
+        body: APP_GUARD_PUSH.body,
+        envelope: alert.envelope,
+        tag: alert.tag || undefined,
+      }),
+      android: {
+        priority: "HIGH",
+        notification: compactObject({
+          channel_id: APP_GUARD_PUSH.channelId,
+          sound: APP_GUARD_PUSH.sound,
+          color: APP_GUARD_PUSH.color,
+          icon: "ic_stat_release",
+          tag: alert.tag || undefined,
+          notification_priority: "PRIORITY_HIGH",
+          default_sound: false,
+        }),
+      },
+    },
+  };
+}
+
 function existingBuild(value) {
   if (!value || typeof value !== "object") return undefined;
   // Build numbers arrive as JSON numbers as often as strings.
@@ -761,6 +879,8 @@ function detailViewSecret(config) {
 
 module.exports = {
   ACCEPTED_COMMAND_TYPES,
+  APP_GUARD_ACTIONS,
+  APP_GUARD_PUSH,
   COMMAND_RUN_MAX_COUNT,
   COMMAND_RUN_RETENTION_DAYS,
   COMMAND_TYPE_LANES,
@@ -792,6 +912,9 @@ module.exports = {
   forbidden,
   intOrNull,
   isoOrNull,
+  appGuardPushMessage,
+  normalizeAppGuardAlerts,
+  normalizeAppGuardKeys,
   normalizePushToken,
   normalizeReleaseEvent,
   normalizeRemoteCommand,

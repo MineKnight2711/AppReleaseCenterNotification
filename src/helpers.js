@@ -122,6 +122,23 @@ function deviceJson(device) {
     // Whether the device gets release results through FCM; the token stays
     // on the relay.
     releasePush: Boolean(stringValue(device.fcmToken)),
+    // The public keys a phone published for App Guard. The desktop trusts
+    // them only after its owner compares a safety code on both screens.
+    ...appGuardJson(device.appGuard),
+  };
+}
+
+function appGuardJson(value) {
+  if (!value || typeof value !== "object") return {};
+  const signPublicKey = stringValue(value.signPublicKey);
+  const boxPublicKey = stringValue(value.boxPublicKey);
+  if (!signPublicKey || !boxPublicKey) return {};
+  return {
+    appGuard: {
+      signPublicKey,
+      boxPublicKey,
+      push: Boolean(stringValue(value.fcmToken)),
+    },
   };
 }
 

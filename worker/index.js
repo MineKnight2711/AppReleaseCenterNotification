@@ -40,6 +40,9 @@ const {
   detailViewSecret,
   intOrNull,
   isoOrNull,
+  appGuardPushMessage,
+  normalizeAppGuardAlerts,
+  normalizeAppGuardKeys,
   normalizePushToken,
   normalizeReleaseEvent,
   normalizeRemoteCommand,
@@ -478,6 +481,61 @@ app.post('/api/mobile/push-token', mobileAuth, async (c) => {
     fcmTokenUpdatedAt: new Date().toISOString(),
   });
   return c.json({ releasePush: Boolean(token) });
+});
+
+/// The phone's App Guard keys and its FCM token for alerts; empty keys take
+/// them back. A device can only ever set its own.
+app.post('/api/mobile/app-guard', mobileAuth, async (c) => {
+  const keys = normalizeAppGuardKeys(await body(c));
+  const device = c.get('mobileDevice');
+  await c.get('store').updateDevice(device.id, {
+    appGuard: keys
+      ? { ...keys, updatedAt: new Date().toISOString() }
+      : null,
+  });
+  return c.json({ appGuard: Boolean(keys), push: Boolean(keys && keys.fcmToken) });
+});
+
+/// Sealed App Guard alerts from a desktop: buzz each phone that asked. The
+/// relay can read none of them; the notification text is fixed.
+app.post('/api/app-guard-alerts', desktopAuth, async (c) => {
+  const alerts = normalizeAppGuardAlerts(await body(c));
+  const account = fcm.parseServiceAccount(c.env.FCM_SERVICE_ACCOUNT_JSON);
+  if (!account) {
+    return c.json(
+      {
+        error:
+          'FCM_SERVICE_ACCOUNT_JSON is not configured on the relay. Set it with wrangler secret put.',
+      },
+      400,
+    );
+  }
+  const store = c.get('store');
+  const devices = new Map((await store.listDevices()).map((d) => [d.id, d]));
+  let sent = 0;
+  let skipped = 0;
+  let removed = 0;
+  const failures = [];
+  for (const alert of alerts) {
+    const device = devices.get(alert.deviceId);
+    const token = stringValue(device && device.appGuard && device.appGuard.fcmToken);
+    if (!token) {
+      skipped += 1;
+      continue;
+    }
+    const result = await fcm.sendFcm(account, appGuardPushMessage(alert, token));
+    if (result.ok) {
+      sent += 1;
+      continue;
+    }
+    failures.push(`${device.displayName || device.id}: ${result.errorCode || result.message}`);
+    if (fcm.isStaleFcmToken(result)) {
+      await store.updateDevice(device.id, { appGuard: { ...device.appGuard, fcmToken: '' } });
+      device.appGuard = { ...device.appGuard, fcmToken: '' };
+      removed += 1;
+    }
+  }
+  return c.json({ alerts: alerts.length, sent, skipped, failed: failures.length, removed, failures });
 });
 
 app.post('/api/mobile/commands', mobileAuth, async (c) => {
