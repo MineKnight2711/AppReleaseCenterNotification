@@ -35,6 +35,7 @@ const COMMAND_TYPE_SCOPES = {
   // A phone that may run release scripts may run the release flow itself.
   release: "run",
   releaseControl: "run",
+  arf: "arf",
   // An App Guard answer is signed by a key the desktop's owner trusted with
   // the App Guard password; the desktop (or its SYSTEM service) checks the
   // signature. The relay only needs to know the device is linked.
@@ -53,13 +54,14 @@ const DESKTOP_SCOPED_COMMAND_TYPES = [
   "iosQuery",
   "release",
   "releaseControl",
+  "arf",
   "appGuard",
 ];
 
 // Types a device may only send to the desktop that paired it. An iOS build
 // host hands its own pairing code to one controlling machine; that grant is
 // not a licence to drive some other Mac on the same relay.
-const PAIRED_DESKTOP_COMMAND_TYPES = ["ios", "iosQuery"];
+const PAIRED_DESKTOP_COMMAND_TYPES = ["ios", "iosQuery", "arf"];
 
 // What a remote iOS release can ask the build host to do. Each is one step of
 // the same workflow the host runs locally, so the list mirrors its buttons.
@@ -157,6 +159,7 @@ const COMMAND_TYPE_LANES = {
   release: "release",
   // Reads and stop: answered while a release holds the runner.
   releaseControl: "control",
+  arf: "control",
   // A frozen app is waiting; a build must not make it wait longer.
   appGuard: "control",
 };
@@ -290,7 +293,85 @@ function normalizeRemoteCommand(body, device, now) {
   return command;
 }
 
+// The Mac retains paths, credentials and the reviewed version. The phone
+// references a preview by its opaque ID, never by a command or ARF flags.
+function arfRequest(payload) {
+  const id = (value) => {
+    if (typeof value !== "string" || !/^[a-zA-Z0-9_-]{1,80}$/.test(value)) {
+      throw badRequest("Invalid ARF identifier.");
+    }
+    return value;
+  };
+  const action = payload.action;
+  switch (action) {
+    case "catalog":
+    case "history":
+      return { action };
+    case "storeStatus": {
+      if (!["android", "ios"].includes(payload.platform)) {
+        throw badRequest("Invalid store.");
+      }
+      const version = payload.version;
+      if (version !== undefined && (payload.platform !== "ios" ||
+          typeof version !== "string" || !/^\d{1,9}(\.\d{1,9}){0,2}$/.test(version))) {
+        throw badRequest("Invalid App Store version.");
+      }
+      return { action, appId: id(payload.appId), platform: payload.platform,
+        ...(version !== undefined ? { version } : {}) };
+    }
+    case "appleSubmit":
+      if (payload.confirmProduction !== true) throw badRequest("Confirm App Store submission.");
+      return { action, reviewId: id(payload.reviewId), confirmProduction: true };
+    case "gitInspect":
+      return { action, appId: id(payload.appId) };
+    case "gitApply": {
+      const { operation, files, stash, confirmGit } = payload;
+      if (!["commit", "push", "pr", "switch", "prSwitch", "merge"].includes(operation) ||
+          confirmGit !== true || typeof stash !== "boolean" ||
+          !Array.isArray(files) || files.length > 250 ||
+          files.some(n => !Number.isInteger(n) || n < 0 || n >= 250) ||
+          new Set(files).size !== files.length ||
+          (operation === "commit" && files.length === 0) ||
+          (stash && !["switch", "prSwitch", "merge"].includes(operation))) {
+        throw badRequest("Invalid Git action or confirmation.");
+      }
+      return { action, operation, previewId: id(payload.previewId), files, stash, confirmGit };
+    }
+    case "preview":
+      if (!["android", "ios", "both"].includes(payload.platform)) {
+        throw badRequest("Invalid ARF platform.");
+      }
+      return { action, appId: id(payload.appId), platform: payload.platform };
+    case "enqueue": {
+      const { mode, parallel, previews } = payload;
+      if (!["build", "test", "production"].includes(mode) ||
+          ![1, 2].includes(parallel) || !Array.isArray(previews) ||
+          previews.length < 1 || previews.length > 32 ||
+          new Set(previews).size !== previews.length ||
+          (mode === "production" && payload.confirmProduction !== true)) {
+        throw badRequest("Invalid ARF batch or missing production confirmation.");
+      }
+      const uploadOnly = payload.uploadOnly ?? [];
+      if (!Array.isArray(uploadOnly) || uploadOnly.length > previews.length ||
+          (uploadOnly.length && mode !== "test") || new Set(uploadOnly).size !== uploadOnly.length ||
+          uploadOnly.some(key => !previews.includes(key))) {
+        throw badRequest("Invalid TestFlight selection.");
+      }
+      return { action, batchId: id(payload.batchId), mode, parallel,
+        ...(uploadOnly.length ? { uploadOnly } : {}),
+        previews: previews.map(id), confirmProduction: payload.confirmProduction === true };
+    }
+    case "cancel":
+    case "retry":
+      return { action, jobId: id(payload.jobId), attempt: id(payload.attempt),
+        confirmProduction: payload.confirmProduction === true };
+    default:
+      throw badRequest("Unknown ARF action.");
+  }
+}
+
 function normalizeRemotePayload(type, payload) {
+  if (type === "arf") return arfRequest(payload);
   if (type === "power") {
     // Matched case-insensitively but stored in the canonical spelling, so a
     // camelCase action such as displayOff survives the round trip.
@@ -528,6 +609,40 @@ function normalizeReleaseEvent(body) {
     platform: clip(stringValue(body.platform), 20),
     version: clip(stringValue(body.version), 60),
     targetDeviceIds: stringArray(body.targetDeviceIds),
+  };
+}
+
+function normalizeArfProgress(body) {
+  const { deviceId, desktopId, batchId, revision, status, total, finished } = body;
+  const id = /^[a-zA-Z0-9_-]{1,80}$/;
+  if (![deviceId, desktopId, batchId].every(value => typeof value === "string" && id.test(value)) ||
+      !Number.isSafeInteger(revision) || revision <= 0 ||
+      !["queued", "running", "waiting", "done", "failed", "canceled"].includes(status) ||
+      !Number.isInteger(total) || total < 1 || total > 32 ||
+      !Number.isInteger(finished) || finished < 0 || finished > total ||
+      (["done", "failed", "canceled"].includes(status) !== (finished === total))) {
+    throw badRequest("Invalid AMC Remote progress.");
+  }
+  return {
+    deviceId, desktopId, batchId, revision, status, total, finished,
+    title: clip(stringValue(body.title), 100) || "AMC Remote",
+    detail: clip(stringValue(body.detail), 160),
+  };
+}
+
+function arfProgressMessage(event, token) {
+  const { deviceId, batchId, revision, status, total, finished, title, detail } = event;
+  // A data message reaches the native service in the background. Android
+  // receives the same stable tag for all steps and retries of this batch.
+  return {
+    message: {
+      token,
+      data: {
+        kind: "arfProgress", deviceId, batchId, revision: String(revision), status,
+        total: String(total), finished: String(finished), title, detail,
+      },
+      android: { priority: "HIGH", ttl: "86400s" },
+    },
   };
 }
 
@@ -923,6 +1038,8 @@ module.exports = {
   objectValue,
   preferredDesktop,
   releasePushMessage,
+  normalizeArfProgress,
+  arfProgressMessage,
   remoteCommandJson,
   remoteInputJson,
   remoteStatus,

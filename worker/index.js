@@ -48,6 +48,8 @@ const {
   normalizeRemoteCommand,
   preferredDesktop,
   releasePushMessage,
+  normalizeArfProgress,
+  arfProgressMessage,
   remoteCommandJson,
   remoteInputJson,
   remoteStatus,
@@ -87,6 +89,12 @@ async function mobileAuth(c, next) {
   const device = await c.get('store').findDeviceByControlTokenHash(secretHash(token));
   if (!device) return c.json({ error: 'Unauthorized.' }, 401);
 
+  if (deviceScopes(device.scopes).includes('arf') &&
+      (!stringValue(c.env.DESKTOP_API_TOKEN) ||
+       ['/api/mobile/app-guard', '/api/mobile/push-token'].includes(c.req.path) ||
+       /\/commands\/[^/]+\/(input|stop)$/.test(c.req.path))) {
+    return c.json({ error: 'Release-only pairing.' }, 403);
+  }
   c.set('mobileDevice', device);
   return next();
 }
@@ -131,6 +139,10 @@ app.get('/api/config', (c) =>
 
 app.post('/api/pairings', desktopAuth, async (c) => {
   const input = await body(c);
+  if (deviceScopes(input.scopes).includes('arf') &&
+      (!stringValue(c.env.DESKTOP_API_TOKEN) || !stringValue(input.desktopId))) {
+    return c.json({ error: 'ARF requires desktop authentication and a host ID.' }, 403);
+  }
   const pairingId = randomId();
   const pairingCode = randomCode();
   const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
@@ -155,7 +167,8 @@ app.post('/api/pairings', desktopAuth, async (c) => {
   pairingUrl.searchParams.set('code', pairingCode);
 
   return c.json(
-    { pairingId, pairingCode, pairingUrl: pairingUrl.toString(), expiresAt },
+    { pairingId, pairingCode, pairingUrl: pairingUrl.toString(), expiresAt,
+      ...(pairing.scopes.includes('arf') ? { arfVersion: 1 } : {}) },
     201,
   );
 });
@@ -458,8 +471,19 @@ app.get('/api/desktop/commands/:commandId/inputs', desktopAuth, async (c) => {
   return c.json({ inputs: inputs.map(remoteInputJson) });
 });
 
+// Release-only phones only need the paired machine's heartbeat. The full
+// state also carries desktop paths, command logs and App Guard metadata.
+async function visibleDesktops(c) {
+  const device = c.get('mobileDevice');
+  if (!deviceScopes(device.scopes).includes('arf')) {
+    return c.get('store').listDesktopStates();
+  }
+  const host = await c.get('store').getDesktopState(device.desktopId);
+  return host ? [{ ...host, state: {} }] : [];
+}
+
 app.get('/api/mobile/desktop-state', mobileAuth, async (c) => {
-  const desktops = await c.get('store').listDesktopStates();
+  const desktops = await visibleDesktops(c);
   const desktop = preferredDesktop(desktops, c.get('mobileDevice'));
   return c.json({ desktop: desktop ? desktopStateJson(desktop) : null });
 });
@@ -468,8 +492,39 @@ app.get('/api/mobile/desktop-state', mobileAuth, async (c) => {
 // with the most recent one, which is the wrong machine as soon as a build
 // host and the desktop driving it both report in.
 app.get('/api/mobile/desktops', mobileAuth, async (c) => {
-  const desktops = await c.get('store').listDesktopStates();
+  const desktops = await visibleDesktops(c);
   return c.json({ desktops: desktops.map(desktopStateJson) });
+});
+
+app.post('/api/mobile/arf-push-token', mobileAuth, async (c) => {
+  const device = c.get('mobileDevice');
+  if (!deviceScopes(device.scopes).includes('arf') || device.platform !== 'android') {
+    return c.json({ error: 'An Android AMC Remote pairing is required.' }, 403);
+  }
+  const token = normalizePushToken((await body(c)).token);
+  await c.get('store').updateDevice(device.id, { arfFcmToken: token });
+  return c.json({ enabled: Boolean(token) });
+});
+
+app.post('/api/arf-progress', desktopAuth, async (c) => {
+  if (!stringValue(c.env.DESKTOP_API_TOKEN)) {
+    return c.json({ error: 'ARF requires desktop authentication.' }, 403);
+  }
+  const progress = normalizeArfProgress(await body(c));
+  const device = await c.get('store').getDevice(progress.deviceId);
+  if (!device || device.desktopId !== progress.desktopId ||
+      !deviceScopes(device.scopes).includes('arf')) {
+    return c.json({ error: 'Device is not paired to this Mac.' }, 404);
+  }
+  if (!device.arfFcmToken) return c.json({ sent: false });
+  const account = fcm.parseServiceAccount(c.env.FCM_SERVICE_ACCOUNT_JSON);
+  if (!account) return c.json({ error: 'Firebase is not configured.' }, 503);
+  const delivery = await fcm.sendFcm(account, arfProgressMessage(progress, device.arfFcmToken));
+  // A new token could already have been registered while FCM handled this
+  // request. Let the next app launch re-register it.
+  if (fcm.isStaleFcmToken(delivery)) return c.json({ sent: false });
+  if (!delivery.ok) return c.json({ error: 'Could not deliver progress.' }, 502);
+  return c.json({ sent: true });
 });
 
 /// The phone's FCM token, or an empty one to stop release pushes.
@@ -540,12 +595,18 @@ app.post('/api/app-guard-alerts', desktopAuth, async (c) => {
 
 app.post('/api/mobile/commands', mobileAuth, async (c) => {
   const input = await body(c);
+  if (stringValue(input.type) === 'arf' && !stringValue(c.env.DESKTOP_API_TOKEN)) {
+    return c.json({ error: 'ARF requires desktop authentication.' }, 403);
+  }
   const command = normalizeRemoteCommand(
     input,
     c.get('mobileDevice'),
     new Date().toISOString(),
   );
   const saved = await c.get('store').createRemoteCommand(command);
+  if (command.type === 'arf' && ['catalog', 'history'].includes(command.payload.action)) {
+    c.executionCtx.waitUntil(c.get('store').cleanupArfResults(command.targetDesktopId));
+  }
   return c.json({ command: remoteCommandJson(saved) }, 201);
 });
 

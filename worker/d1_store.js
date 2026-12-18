@@ -110,6 +110,11 @@ export class D1NotificationStore {
     );
   }
 
+  async getDevice(deviceId) {
+    const row = await this.db.prepare('SELECT doc FROM devices WHERE id = ?').bind(deviceId).first();
+    return parse(row);
+  }
+
   async updateDevice(deviceId, patch) {
     const device = parse(
       await this.db.prepare('SELECT doc FROM devices WHERE id = ?').bind(deviceId).first(),
@@ -254,6 +259,18 @@ export class D1NotificationStore {
     return command;
   }
 
+  // Catalog pictures and job snapshots are transient responses. The Mac
+  // owns the queue and the durable release history.
+  async cleanupArfResults(desktopId) {
+    const before = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+    await this.db.prepare(
+      "DELETE FROM remote_commands WHERE command_id IN (" +
+      "SELECT command_id FROM remote_commands WHERE status IN ('completed', 'failed') " +
+      "AND lane = 'control' AND target_desktop_id = ? AND created_at < ? " +
+      "AND json_extract(doc, '$.type') = 'arf' LIMIT 20)",
+    ).bind(desktopId, before).run();
+  }
+
   async getRemoteCommand(commandId) {
     return parse(
       await this.db
@@ -293,6 +310,7 @@ export class D1NotificationStore {
     const command = await this.getRemoteCommand(commandId);
     if (!command || command.status !== 'queued') return null;
 
+    if (command.type === 'arf' && command.targetDesktopId !== desktopId) return null;
     const claimed = {
       ...command,
       status: 'claimed',
