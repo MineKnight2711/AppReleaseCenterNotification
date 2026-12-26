@@ -4,6 +4,9 @@ compatibility_date = "2026-09-01"
 # helpers.js signs and hashes with node:crypto, which this flag provides.
 compatibility_flags = ["nodejs_compat"]
 
+[build]
+command = "cargo build --manifest-path rust/Cargo.toml --release --target wasm32-unknown-unknown"
+
 # The PWA. The catch-all route in worker/index.js hands anything that is not
 # /api/* to this binding, so client-side routes such as /runs/<id> still land
 # on index.html.

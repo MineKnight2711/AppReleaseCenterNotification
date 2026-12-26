@@ -12,6 +12,7 @@ import helpers from '../src/helpers.js';
 import fcm from '../src/fcm.js';
 import { D1NotificationStore } from './d1_store.js';
 import { createPushClient } from './push.js';
+import { retryMs } from './queue.js';
 
 const {
   buildCommandPayload,
@@ -406,6 +407,7 @@ function queueRoute(lane) {
       desktopId,
       longPollMs(c),
       lane,
+      retryMs,
     );
     return c.json({ commands: commands.map(remoteCommandJson) });
   };

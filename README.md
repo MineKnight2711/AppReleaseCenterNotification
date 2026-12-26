@@ -1,5 +1,28 @@
 # Release Command Relay
 
+## Cloudflare queue
+
+The Worker builds the queue policy from Rust before bundling. Install stable Rust
+and Node 22.13+ for the SQLite regression check. The SQL uses the existing
+`remote_commands_queue` index twice to merge addressed and legacy commands.
+No schema migration is required. Only requests with all three filters use this path.
+
+```sh
+rustup target add wasm32-unknown-unknown
+npm ci
+cargo test --manifest-path rust/Cargo.toml
+cargo build --manifest-path rust/Cargo.toml --release --target wasm32-unknown-unknown
+node worker/queue-check.mjs
+npm test -- --runInBand
+npx wrangler deploy --dry-run
+```
+
+After an immediate read and a 1 s retry, the maximum interval is 1.5 s on
+control and 3 s on release. Two empty 12 s polls make 16 reads instead of 26
+in the fake-clock test with zero SQL latency. This measures statement calls.
+Observe D1 rows read and delivery latency separately before promoting the Worker.
+The existing JS-only host keeps its previous one-second schedule.
+
 Self-hosted Web Push and remote-command relay for App Release Center. This
 replaces Firebase Functions/Hosting with a plain Node.js service, and can use
 Firestore for persistent device links, desktop heartbeat state, and queued

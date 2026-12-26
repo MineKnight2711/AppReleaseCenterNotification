@@ -198,8 +198,9 @@ const MAX_APP_GUARD_ENVELOPE_LENGTH = 3000;
 const MAX_APP_GUARD_ALERTS = 40;
 const BASE64URL = /^[A-Za-z0-9_-]+$/;
 
-async function waitForQueuedCommands(store, desktopId, waitMs, lane) {
+async function waitForQueuedCommands(store, desktopId, waitMs, lane, retryMs = () => 1000) {
   const deadline = Date.now() + waitMs;
+  let empty = 0;
   while (true) {
     const commands = await store.listRemoteCommands({
       status: "queued",
@@ -207,8 +208,9 @@ async function waitForQueuedCommands(store, desktopId, waitMs, lane) {
       lane,
       limit: 10,
     });
-    if (commands.length > 0 || Date.now() >= deadline) return commands;
-    await delay(Math.min(1000, deadline - Date.now()));
+    const remaining = deadline - Date.now();
+    if (commands.length > 0 || remaining <= 0) return commands;
+    await delay(Math.min(remaining, retryMs(++empty, remaining, lane === "control" ? 1 : 0)));
   }
 }
 

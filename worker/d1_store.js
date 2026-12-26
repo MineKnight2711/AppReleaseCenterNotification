@@ -5,6 +5,8 @@
 // plain objects, this one merges the JSON document and rewrites the few
 // columns the indexes need.
 
+import { queueSql } from './queue.js';
+
 const parse = (row) => (row ? JSON.parse(row.doc) : null);
 const parseAll = (result) => (result.results || []).map((row) => JSON.parse(row.doc));
 
@@ -264,6 +266,9 @@ export class D1NotificationStore {
   }
 
   async listRemoteCommands({ status, targetDesktopId, lane, limit = 20 } = {}) {
+    if (status && targetDesktopId && lane) {
+      return parseAll(await this.db.prepare(queueSql).bind(status, lane, targetDesktopId, limit).all());
+    }
     const where = [];
     const bindings = [];
     if (status) {
