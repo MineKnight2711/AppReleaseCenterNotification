@@ -22,11 +22,12 @@ pub extern "C" fn retry_ms(empty_count: u32, remaining_ms: u32, control: u32) ->
 
 // Split the two target ranges so SQLite can merge two ordered index walks.
 // The caller always supplies a non-empty desktop id. Bind it once, never interpolate.
+// Legacy records came first on ties in the original queue index walk.
 const SQL: &str = "SELECT doc, created_at FROM remote_commands
-      WHERE status = ?1 AND lane = ?2 AND target_desktop_id = ?3
+      WHERE status = ?1 AND lane = ?2 AND target_desktop_id = ''
     UNION ALL
     SELECT doc, created_at FROM remote_commands
-      WHERE status = ?1 AND lane = ?2 AND target_desktop_id = ''
+      WHERE status = ?1 AND lane = ?2 AND target_desktop_id = ?3
     ORDER BY created_at ASC LIMIT ?4";
 
 #[unsafe(no_mangle)]

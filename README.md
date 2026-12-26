@@ -13,6 +13,7 @@ npm ci
 cargo test --manifest-path rust/Cargo.toml
 cargo build --manifest-path rust/Cargo.toml --release --target wasm32-unknown-unknown
 node worker/queue-check.mjs
+node worker/queue-d1.mjs
 npm test -- --runInBand
 npx wrangler deploy --dry-run
 ```

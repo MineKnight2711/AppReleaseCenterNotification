@@ -12,6 +12,9 @@ const sql = new TextDecoder().decode(new Uint8Array(p.memory.buffer, p.queue_sql
 const db = new DatabaseSync(':memory:');
 db.exec(read('schema.sql').toString());
 const put = db.prepare('INSERT INTO remote_commands VALUES (?, ?, ?, ?, ?, ?)');
+for (const id of ['pc', '', 'other']) {
+  put.run('tie-' + id, 'queued', 'control', id, '1969-12-31T23:59:59.000Z', JSON.stringify({id}));
+}
 for (let id = 0; id < 300; id++) {
   put.run(String(id), id % 7 ? 'queued' : 'done', id % 3 ? 'release' : 'control',
     ['pc', '', 'other', null][id % 4], new Date(id * 1000).toISOString(), JSON.stringify({id}));
